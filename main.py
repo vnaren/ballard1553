@@ -14,6 +14,7 @@ from PySide6.QtCore import Qt
 
 from mil1553_controller import Mil1553Controller
 from health_analog_gui import HealthCheckWindow
+from sine_wave_gui_ICD import SineWaveWindow
 
 
 class HomeWindow(QWidget):
@@ -30,6 +31,7 @@ class HomeWindow(QWidget):
 
         self.controller = Mil1553Controller()
         self.health_window = None
+        self.sine_window = None
 
         self._init_ui()
         self._apply_styles()
@@ -114,6 +116,7 @@ class HomeWindow(QWidget):
         center_layout.addStretch()
 
         btn_row = QHBoxLayout()
+        btn_row.setSpacing(24)
         btn_row.addStretch()
 
         self.health_btn = QPushButton("HEALTH CHECK/ANALOG")
@@ -121,6 +124,12 @@ class HomeWindow(QWidget):
         self.health_btn.setFixedSize(280, 52)
         self.health_btn.clicked.connect(self.open_health_check)
         btn_row.addWidget(self.health_btn)
+
+        self.sine_btn = QPushButton("SINE WAVE GENERATOR")
+        self.sine_btn.setObjectName("primaryBtn")
+        self.sine_btn.setFixedSize(280, 52)
+        self.sine_btn.clicked.connect(self.open_sine_wave)
+        btn_row.addWidget(self.sine_btn)
 
         btn_row.addStretch()
         center_layout.addLayout(btn_row)
@@ -182,8 +191,27 @@ class HomeWindow(QWidget):
         self.health_window.raise_()
         self.health_window.activateWindow()
 
+    def open_sine_wave(self):
+        if self.sine_window is None:
+            self.sine_window = SineWaveWindow(self.controller)
+        self.sine_window.show()
+
+        # Fit cleanly inside the available screen area (above the taskbar)
+        screen = QApplication.primaryScreen().availableGeometry()
+        frame_w = self.sine_window.frameGeometry().width() - self.sine_window.geometry().width()
+        frame_h = self.sine_window.frameGeometry().height() - self.sine_window.geometry().height()
+        self.sine_window.move(screen.x(), screen.y())
+        self.sine_window.resize(screen.width() - frame_w, screen.height() - frame_h)
+
+        self.sine_window.raise_()
+        self.sine_window.activateWindow()
+
     def closeEvent(self, event):
-        """Safely close the 1553 card when the Home Page exits."""
+        """Safely close child windows and the 1553 card when the Home Page exits."""
+        if self.sine_window is not None and self.sine_window.isVisible():
+            self.sine_window.close()
+        if self.health_window is not None and self.health_window.isVisible():
+            self.health_window.close()
         self.controller.disconnect()
         event.accept()
 
