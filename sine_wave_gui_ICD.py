@@ -76,7 +76,11 @@ class SineWaveWorker(QThread):
         self.time_data = time_data
         self.signals = signals
         self.data_lock = data_lock
-        self.log_dir = log_dir
+        if not os.path.isabs(log_dir):
+            base_dir = os.path.dirname(os.path.abspath(__file__))
+            self.log_dir = os.path.join(base_dir, log_dir)
+        else:
+            self.log_dir = log_dir
 
         self._cmd_hex_log: list[int] = []
         self._fb_hex_log: list[int] = []
@@ -520,7 +524,7 @@ class SineWaveWindow(QWidget):
                 font-size: 15px;
                 color: #111827;
             }
-            QLabel, QCheckBox {
+            QLabel {
                 background-color: transparent;
             }
             QLabel#statusLabel {
@@ -543,9 +547,6 @@ class SineWaveWindow(QWidget):
             }
             QDoubleSpinBox, QSpinBox {
                 background-color: #ffffff;
-                border: 1px solid #6b7280;
-                border-radius: 4px;
-                padding: 4px 8px;
                 min-height: 28px;
                 font-size: 15px;
             }
@@ -589,6 +590,7 @@ class SineWaveWindow(QWidget):
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+    app.setStyle("Fusion")
     window = SineWaveWindow()
     window.show()
 
