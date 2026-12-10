@@ -1,284 +1,351 @@
+import multiprocessing as mp
 import sys
+
 from PySide6.QtWidgets import (
     QApplication,
+    QMainWindow,
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
+    QFrame,
     QLabel,
     QComboBox,
     QPushButton,
-    QFrame,
     QMessageBox,
+    QProxyStyle,
+    QStyle,
 )
 from PySide6.QtCore import Qt
 
 from mil1553_controller import Mil1553Controller
 from health_analog_gui import HealthCheckWindow
-from sine_wave_gui_ICD import SineWaveWindow
+from sine_wave_gui import SineWaveWindow
 
 
-class HomeWindow(QWidget):
+class FusionDropdownStyle(QProxyStyle):
+    """Wraps Fusion so every QComboBox opens as a compact scrollable dropdown list."""
+
+    def styleHint(self, hint, option=None, widget=None, returnData=None):
+        if hint == QStyle.StyleHint.SH_ComboBox_Popup:
+            return 0
+        return super().styleHint(hint, option, widget, returnData)
+
+
+class HomeWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("MIL-STD-1553 Tester v1.0")
-        self.setWindowFlags(
-            Qt.WindowType.Window
-            | Qt.WindowType.CustomizeWindowHint
-            | Qt.WindowType.WindowTitleHint
-            | Qt.WindowType.WindowMinimizeButtonHint
-            | Qt.WindowType.WindowCloseButtonHint
-        )
-
         self.controller = Mil1553Controller()
         self.health_window = None
         self.sine_window = None
 
+        self.setWindowTitle("MIL-STD-1553 Bus Tester")
         self._init_ui()
         self._apply_styles()
+        self._update_connection_ui(False)
 
     def _init_ui(self):
-        main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(0, 0, 0, 0)
-        main_layout.setSpacing(0)
+        central = QWidget()
+        self.setCentralWidget(central)
 
-        # --- Top Header Bar ---
+        root_layout = QVBoxLayout(central)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+
+        # --- Top Dark Header Bar (Global Hardware Configuration) ---
         header = QFrame()
         header.setObjectName("headerBar")
-        header.setFixedHeight(76)
-
         header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(20, 10, 20, 10)
+        header_layout.setContentsMargins(20, 14, 20, 14)
         header_layout.setSpacing(14)
 
-        title_label = QLabel("MIL-STD-1553\nTester v1.0")
-        title_label.setObjectName("titleLabel")
+        title_label = QLabel("MIL-STD-1553 Control Hub")
+        title_label.setObjectName("headerTitle")
         header_layout.addWidget(title_label)
+        header_layout.addStretch()
 
-        header_layout.addSpacing(20)
+        header_layout.addWidget(self._header_label("Device:"))
+        self.device_combo = QComboBox()
+        for dev in range(4):
+            self.device_combo.addItem(f"Device {dev}", dev)
+        self.device_combo.setCurrentIndex(0)
+        self.device_combo.setMinimumWidth(95)
+        self.device_combo.setMinimumHeight(34)
+        header_layout.addWidget(self.device_combo)
 
-        # RT Address (00 to 30)
-        rt_label = QLabel("RT Address:")
-        rt_label.setObjectName("headerText")
+        header_layout.addWidget(self._header_label("RT Addr:"))
         self.rt_combo = QComboBox()
-        self.rt_combo.addItems([f"{i:02d}" for i in range(31)])
-        self.rt_combo.setCurrentText("05")
-        self.rt_combo.setFixedSize(85, 34)
-        self.rt_combo.currentTextChanged.connect(self._on_config_changed)
-        header_layout.addWidget(rt_label)
+        for rt in range(31):
+            self.rt_combo.addItem(str(rt), rt)
+        self.rt_combo.setCurrentIndex(8)  # Default RT 8
+        self.rt_combo.setMinimumWidth(80)
+        self.rt_combo.setMinimumHeight(34)
+        self.rt_combo.setMaxVisibleItems(10)
+        self.rt_combo.view().setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
         header_layout.addWidget(self.rt_combo)
 
-        # Sub Address (01 to 30)
-        sa_label = QLabel("Sub Address:")
-        sa_label.setObjectName("headerText")
+        header_layout.addWidget(self._header_label("Sub-Addr:"))
         self.sa_combo = QComboBox()
-        self.sa_combo.addItems([f"{i:02d}" for i in range(1, 31)])
-        self.sa_combo.setCurrentText("10")
-        self.sa_combo.setFixedSize(85, 34)
-        self.sa_combo.currentTextChanged.connect(self._on_config_changed)
-        header_layout.addWidget(sa_label)
+        for sa in range(1, 31):
+            self.sa_combo.addItem(str(sa), sa)
+        self.sa_combo.setCurrentIndex(3)  # Default SA 4
+        self.sa_combo.setMinimumWidth(80)
+        self.sa_combo.setMinimumHeight(34)
+        self.sa_combo.setMaxVisibleItems(10)
+        self.sa_combo.view().setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
         header_layout.addWidget(self.sa_combo)
 
-        # Device Number (Card 0, 1, 2, 3)
-        dev_label = QLabel("Device Number:")
-        dev_label.setObjectName("headerText")
-        self.dev_combo = QComboBox()
-        self.dev_combo.addItem("Device 0", 0)
-        self.dev_combo.addItem("Device 1", 1)
-        self.dev_combo.addItem("Device 2", 2)
-        self.dev_combo.addItem("Device 3", 3)
-        self.dev_combo.setCurrentIndex(0)
-        self.dev_combo.setFixedSize(120, 34)
-        header_layout.addWidget(dev_label)
-        header_layout.addWidget(self.dev_combo)
-
-        header_layout.addSpacing(12)
-
-        # Connect Button
         self.connect_btn = QPushButton("Connect")
         self.connect_btn.setObjectName("connectBtn")
-        self.connect_btn.setFixedSize(120, 34)
-        self.connect_btn.clicked.connect(self.toggle_connection)
+        self.connect_btn.setFixedSize(115, 36)
+        self.connect_btn.clicked.connect(self.connect_hardware)
         header_layout.addWidget(self.connect_btn)
 
-        # Status LED (Red = Disconnected, Green = Connected)
+        self.disconnect_btn = QPushButton("Disconnect")
+        self.disconnect_btn.setObjectName("disconnectBtn")
+        self.disconnect_btn.setFixedSize(115, 36)
+        self.disconnect_btn.clicked.connect(self.disconnect_hardware)
+        header_layout.addWidget(self.disconnect_btn)
+
+        # Status LED + text
         self.status_led = QLabel()
-        self.status_led.setFixedSize(18, 18)
-        self._set_led_status(False)
+        self.status_led.setFixedSize(14, 14)
         header_layout.addWidget(self.status_led)
 
-        header_layout.addStretch()
-        main_layout.addWidget(header)
+        self.status_text = QLabel("Disconnected")
+        self.status_text.setObjectName("headerStatus")
+        header_layout.addWidget(self.status_text)
 
-        # --- Center Content Area ---
-        center_area = QFrame()
-        center_area.setObjectName("centerArea")
-        center_layout = QVBoxLayout(center_area)
-        center_layout.addStretch()
+        root_layout.addWidget(header)
 
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(24)
-        btn_row.addStretch()
+        # --- Center Workspace (Module Launchers) ---
+        workspace = QWidget()
+        workspace_layout = QVBoxLayout(workspace)
+        workspace_layout.setContentsMargins(32, 32, 32, 32)
+        workspace_layout.addStretch()
 
-        self.health_btn = QPushButton("HEALTH CHECK/ANALOG")
-        self.health_btn.setObjectName("primaryBtn")
-        self.health_btn.setFixedSize(280, 52)
+        card = QFrame()
+        card.setObjectName("moduleCard")
+        card.setFixedWidth(520)
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(32, 28, 32, 32)
+        card_layout.setSpacing(18)
+
+        card_title = QLabel("Test Modules")
+        card_title.setObjectName("cardTitle")
+        card_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        card_layout.addWidget(card_title)
+
+        card_subtitle = QLabel(
+            "Configure the USB-1553 card above, then launch a test window below."
+        )
+        card_subtitle.setObjectName("cardSubtitle")
+        card_subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        card_subtitle.setWordWrap(True)
+        card_layout.addWidget(card_subtitle)
+
+        self.health_btn = QPushButton("Health Check (Analog 32-Word)")
+        self.health_btn.setObjectName("moduleBtn")
+        self.health_btn.setFixedHeight(52)
         self.health_btn.clicked.connect(self.open_health_check)
-        btn_row.addWidget(self.health_btn)
+        card_layout.addWidget(self.health_btn)
 
-        self.sine_btn = QPushButton("SINE WAVE GENERATOR")
-        self.sine_btn.setObjectName("primaryBtn")
-        self.sine_btn.setFixedSize(280, 52)
+        # Double && displays a literal "&" in Qt QPushButton labels
+        self.sine_btn = QPushButton("Sine Wave Generator && Live Plot")
+        self.sine_btn.setObjectName("moduleBtn")
+        self.sine_btn.setFixedHeight(52)
         self.sine_btn.clicked.connect(self.open_sine_wave)
-        btn_row.addWidget(self.sine_btn)
+        card_layout.addWidget(self.sine_btn)
 
-        btn_row.addStretch()
-        center_layout.addLayout(btn_row)
-        center_layout.addStretch()
-        main_layout.addWidget(center_area, stretch=1)
+        center_row = QHBoxLayout()
+        center_row.addStretch()
+        center_row.addWidget(card)
+        center_row.addStretch()
 
-        # --- Bottom Footer Bar ---
-        footer = QFrame()
-        footer.setObjectName("footerBar")
-        footer.setFixedHeight(28)
-        main_layout.addWidget(footer)
+        workspace_layout.addLayout(center_row)
+        workspace_layout.addStretch()
 
-    def _set_led_status(self, connected: bool):
-        color = "#22c55e" if connected else "#ef4444"
-        self.status_led.setStyleSheet(
-            f"background-color: {color}; border-radius: 9px; border: 1px solid #0f172a;"
-        )
+        root_layout.addWidget(workspace, stretch=1)
 
-    def _on_config_changed(self):
-        """Keep RT and Sub-Address synced if changed while already connected."""
-        self.controller.set_config(
-            cardnum=self.dev_combo.currentData(),
-            rt_addr=int(self.rt_combo.currentText()),
-            sub_addr=int(self.sa_combo.currentText()),
-        )
+    def _header_label(self, text: str) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setObjectName("headerLabel")
+        return lbl
 
-    def toggle_connection(self):
-        if not self.controller.is_connected:
-            cardnum = self.dev_combo.currentData()
-            rt_addr = int(self.rt_combo.currentText())
-            sub_addr = int(self.sa_combo.currentText())
+    def connect_hardware(self):
+        cardnum = self.device_combo.currentData()
+        rt_addr = self.rt_combo.currentData()
+        sub_addr = self.sa_combo.currentData()
 
-            try:
-                self.controller.connect(cardnum, rt_addr, sub_addr)
-                self._set_led_status(True)
-                self.connect_btn.setText("Disconnect")
-                self.dev_combo.setEnabled(False)
-            except Exception as e:
-                self._set_led_status(False)
-                QMessageBox.critical(self, "Connection Error", str(e))
-        else:
+        try:
+            self.controller.connect(cardnum, rt_addr, sub_addr)
+            self._update_connection_ui(True)
+        except Exception as e:
+            self._update_connection_ui(False)
+            QMessageBox.critical(self, "Connection Error", str(e))
+
+    def disconnect_hardware(self):
+        try:
             self.controller.disconnect()
-            self._set_led_status(False)
-            self.connect_btn.setText("Connect")
-            self.dev_combo.setEnabled(True)
+        except Exception as e:
+            QMessageBox.warning(self, "Disconnect Warning", str(e))
+        finally:
+            self._update_connection_ui(False)
+
+    def _update_connection_ui(self, connected: bool):
+        self.device_combo.setEnabled(not connected)
+        self.rt_combo.setEnabled(not connected)
+        self.sa_combo.setEnabled(not connected)
+        self.connect_btn.setEnabled(not connected)
+        self.disconnect_btn.setEnabled(connected)
+
+        if connected:
+            self.status_led.setStyleSheet(
+                "background-color: #22c55e; border-radius: 7px; border: 1px solid #15803d;"
+            )
+            self.status_text.setText(
+                f"Connected (Dev {self.controller.cardnum}, RT {self.controller.rt_addr})"
+            )
+        else:
+            self.status_led.setStyleSheet(
+                "background-color: #ef4444; border-radius: 7px; border: 1px solid #b91c1c;"
+            )
+            self.status_text.setText("Disconnected")
 
     def open_health_check(self):
         if self.health_window is None:
-            self.health_window = HealthCheckWindow(self.controller)
-        self.health_window.show()
-
-        # Fit cleanly inside the available screen area (above the taskbar)
-        screen = QApplication.primaryScreen().availableGeometry()
-        frame_w = self.health_window.frameGeometry().width() - self.health_window.geometry().width()
-        frame_h = self.health_window.frameGeometry().height() - self.health_window.geometry().height()
-        self.health_window.move(screen.x(), screen.y())
-        self.health_window.resize(screen.width() - frame_w, screen.height() - frame_h)
-
+            self.health_window = HealthCheckWindow(controller=self.controller)
+        self.health_window.showMaximized()
         self.health_window.raise_()
         self.health_window.activateWindow()
 
     def open_sine_wave(self):
         if self.sine_window is None:
-            self.sine_window = SineWaveWindow(self.controller)
-        self.sine_window.show()
-
-        # Fit cleanly inside the available screen area (above the taskbar)
-        screen = QApplication.primaryScreen().availableGeometry()
-        frame_w = self.sine_window.frameGeometry().width() - self.sine_window.geometry().width()
-        frame_h = self.sine_window.frameGeometry().height() - self.sine_window.geometry().height()
-        self.sine_window.move(screen.x(), screen.y())
-        self.sine_window.resize(screen.width() - frame_w, screen.height() - frame_h)
-
+            self.sine_window = SineWaveWindow(controller=self.controller)
+        self.sine_window.showMaximized()
         self.sine_window.raise_()
         self.sine_window.activateWindow()
 
     def closeEvent(self, event):
-        """Safely close child windows and the 1553 card when the Home Page exits."""
-        if self.sine_window is not None and self.sine_window.isVisible():
+        if self.sine_window is not None:
             self.sine_window.close()
-        if self.health_window is not None and self.health_window.isVisible():
+        if self.health_window is not None:
             self.health_window.close()
-        self.controller.disconnect()
+        try:
+            self.controller.disconnect()
+        except Exception:
+            pass
         event.accept()
 
     def _apply_styles(self):
+        # Keep QComboBox border unstyled so Fusion renders crisp native dropdown arrows
         self.setStyleSheet("""
-            QWidget {
+            QMainWindow, QWidget {
+                background-color: #f3f4f6;
                 font-family: "Segoe UI", Arial, sans-serif;
-                font-size: 14px;
+                font-size: 15px;
+                color: #111827;
             }
-            QFrame#headerBar, QFrame#footerBar {
-                background-color: #152538;
+            QFrame#headerBar {
+                background-color: #1f2937;
+                border-bottom: 2px solid #111827;
             }
-            QLabel#titleLabel {
+            QLabel#headerTitle {
                 color: #ffffff;
-                font-size: 16px;
+                font-size: 19px;
                 font-weight: bold;
                 background-color: transparent;
             }
-            QLabel#headerText {
-                color: #e2e8f0;
+            QLabel#headerLabel, QLabel#headerStatus {
+                color: #e5e7eb;
                 font-size: 14px;
+                font-weight: 500;
                 background-color: transparent;
             }
             QComboBox {
                 background-color: #ffffff;
                 color: #111827;
-                border: 1px solid #cbd5e1;
-                border-radius: 4px;
-                padding: 4px 8px;
+                font-size: 15px;
             }
-            QPushButton#connectBtn {
+            QComboBox QAbstractItemView {
                 background-color: #ffffff;
                 color: #111827;
+                selection-background-color: #1565c0;
+                selection-color: #ffffff;
+            }
+            QComboBox:disabled {
+                background-color: #d1d5db;
+                color: #6b7280;
+            }
+            QPushButton#connectBtn {
+                background-color: #1565c0;
+                color: #ffffff;
                 font-weight: 600;
-                border: none;
+                border: 1px solid #0d47a1;
                 border-radius: 4px;
             }
             QPushButton#connectBtn:hover {
-                background-color: #e2e8f0;
+                background-color: #0d47a1;
             }
-            QFrame#centerArea {
+            QPushButton#connectBtn:disabled {
+                background-color: #4b5563;
+                border-color: #4b5563;
+                color: #9ca3af;
+            }
+            QPushButton#disconnectBtn {
+                background-color: #dc2626;
+                color: #ffffff;
+                font-weight: 600;
+                border: 1px solid #b91c1c;
+                border-radius: 4px;
+            }
+            QPushButton#disconnectBtn:hover {
+                background-color: #b91c1c;
+            }
+            QPushButton#disconnectBtn:disabled {
+                background-color: #4b5563;
+                border-color: #4b5563;
+                color: #9ca3af;
+            }
+            QFrame#moduleCard {
                 background-color: #ffffff;
+                border: 1px solid #d1d5db;
+                border-radius: 8px;
             }
-            QPushButton#primaryBtn {
+            QLabel#cardTitle {
+                font-size: 22px;
+                font-weight: bold;
+                color: #111827;
+                background-color: transparent;
+            }
+            QLabel#cardSubtitle {
+                font-size: 14px;
+                color: #4b5563;
+                background-color: transparent;
+            }
+            QPushButton#moduleBtn {
                 background-color: #1565c0;
                 color: #ffffff;
                 font-size: 16px;
-                font-weight: bold;
-                border: none;
+                font-weight: 600;
+                border: 1px solid #0d47a1;
                 border-radius: 6px;
             }
-            QPushButton#primaryBtn:hover {
+            QPushButton#moduleBtn:hover {
                 background-color: #0d47a1;
             }
         """)
 
 
 if __name__ == "__main__":
+    mp.freeze_support()
     app = QApplication(sys.argv)
-    window = HomeWindow()
-    window.show()
+    app.setStyle(FusionDropdownStyle("Fusion"))
 
-    # Fit cleanly inside the available screen area (above the taskbar)
-    screen = app.primaryScreen().availableGeometry()
-    frame_w = window.frameGeometry().width() - window.geometry().width()
-    frame_h = window.frameGeometry().height() - window.geometry().height()
-    window.move(screen.x(), screen.y())
-    window.resize(screen.width() - frame_w, screen.height() - frame_h)
+    window = HomeWindow()
+    window.showMaximized()
 
     sys.exit(app.exec())

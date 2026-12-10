@@ -24,9 +24,10 @@ class HealthCheckWindow(QWidget):
         self.setWindowTitle("Health Check / Analog")
         self.setWindowFlags(
             Qt.WindowType.Window
-            | Qt.WindowType.CustomizeWindowHint
             | Qt.WindowType.WindowTitleHint
+            | Qt.WindowType.WindowSystemMenuHint
             | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint
             | Qt.WindowType.WindowCloseButtonHint
         )
         self._init_ui()
@@ -34,14 +35,14 @@ class HealthCheckWindow(QWidget):
 
     def _init_ui(self):
         main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(16, 16, 16, 16)
-        main_layout.setSpacing(14)
+        main_layout.setContentsMargins(16, 12, 16, 12)
+        main_layout.setSpacing(12)
 
         # Main GroupBox
         group_box = QGroupBox("Health Check / Analog")
         group_layout = QVBoxLayout(group_box)
         group_layout.setContentsMargins(16, 24, 16, 16)
-        group_layout.setSpacing(12)
+        group_layout.setSpacing(14)
 
         # Top Control Row (Centered ComboBox + Button)
         top_row = QHBoxLayout()
@@ -51,12 +52,12 @@ class HealthCheckWindow(QWidget):
         self.combo_box = QComboBox()
         self.combo_box.addItems(["1", "2"])
         self.combo_box.setMinimumWidth(300)
-        self.combo_box.setFixedHeight(42)
+        self.combo_box.setFixedHeight(40)
         top_row.addWidget(self.combo_box)
 
         self.health_btn = QPushButton("HEALTH/ANALOG")
         self.health_btn.setObjectName("healthBtn")
-        self.health_btn.setFixedSize(240, 42)
+        self.health_btn.setFixedSize(240, 40)
         self.health_btn.clicked.connect(self.on_health_analog_clicked)
         top_row.addWidget(self.health_btn)
 
@@ -238,8 +239,11 @@ class HealthCheckWindow(QWidget):
         grid_layout.addWidget(self.label_32, 7, 6)
         grid_layout.addWidget(self.input_32, 7, 7)
 
-        group_layout.addLayout(grid_layout)
-        main_layout.addWidget(group_box)
+        for row in range(8):
+            grid_layout.setRowStretch(row, 1)
+
+        group_layout.addLayout(grid_layout, stretch=1)
+        main_layout.addWidget(group_box, stretch=1)
 
         # Bottom Close Button
         bottom_row = QHBoxLayout()
@@ -247,7 +251,7 @@ class HealthCheckWindow(QWidget):
 
         self.close_btn = QPushButton("Close")
         self.close_btn.setObjectName("closeBtn")
-        self.close_btn.setFixedSize(150, 42)
+        self.close_btn.setFixedSize(150, 40)
         self.close_btn.clicked.connect(self.close)
         bottom_row.addWidget(self.close_btn)
 
@@ -262,10 +266,14 @@ class HealthCheckWindow(QWidget):
         try:
             # Optional: If your hardware requires a BC-to-RT trigger command first, uncomment below:
             # selected_mode = int(self.combo_box.currentText())
-            # self.controller.send_bc_to_rt([selected_mode])
+            # self.controller.send_bc_to_rt(self.controller.rt_addr, self.controller.sub_addr, [selected_mode])
 
             # RT-to-BC: Read 32 words using the RT & Sub-Address configured on the Home Page
-            status_word, data = self.controller.receive_rt_to_bc(word_count=32)
+            status_word, data = self.controller.receive_rt_to_bc(
+                self.controller.rt_addr,
+                self.controller.sub_addr,
+                32,
+            )
 
             self.input_01.setText(f"{data[0]:04X}")
             self.input_02.setText(f"{data[1]:04X}")
@@ -304,6 +312,7 @@ class HealthCheckWindow(QWidget):
             QMessageBox.critical(self, "1553 Communication Error", str(e))
 
     def _apply_styles(self):
+        # Leave QComboBox borders unstyled so Fusion draws crisp native dropdown arrows
         self.setStyleSheet("""
             QWidget {
                 background-color: #f3f4f6;
@@ -329,11 +338,15 @@ class HealthCheckWindow(QWidget):
                 color: #111827;
             }
             QComboBox {
-                background-color: #eef2f7;
-                border: 1px solid #6b7280;
-                border-radius: 4px;
-                padding: 6px 12px;
+                background-color: #ffffff;
+                color: #111827;
                 font-size: 16px;
+            }
+            QComboBox QAbstractItemView {
+                background-color: #ffffff;
+                color: #111827;
+                selection-background-color: #1565c0;
+                selection-color: #ffffff;
             }
             QLineEdit {
                 background-color: #ffffff;
@@ -352,35 +365,28 @@ class HealthCheckWindow(QWidget):
                 color: #ffffff;
                 font-size: 16px;
                 font-weight: 600;
-                border: none;
+                border: 1px solid #0d47a1;
                 border-radius: 4px;
             }
             QPushButton#healthBtn:hover {
                 background-color: #0d47a1;
             }
             QPushButton#closeBtn {
-                background-color: #c7cbd1;
+                background-color: #e5e7eb;
                 color: #111827;
                 border: 1px solid #9ca3af;
                 border-radius: 4px;
                 font-size: 16px;
             }
             QPushButton#closeBtn:hover {
-                background-color: #b5bac2;
+                background-color: #d1d5db;
             }
         """)
 
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+    app.setStyle("Fusion")
     window = HealthCheckWindow()
-    window.show()
-
-    # Fit cleanly inside the available screen area (above the taskbar)
-    screen = app.primaryScreen().availableGeometry()
-    frame_w = window.frameGeometry().width() - window.geometry().width()
-    frame_h = window.frameGeometry().height() - window.geometry().height()
-    window.move(screen.x(), screen.y())
-    window.resize(screen.width() - frame_w, screen.height() - frame_h)
-
+    window.showMaximized()
     sys.exit(app.exec())

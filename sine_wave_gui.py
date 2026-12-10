@@ -1,11 +1,8 @@
-import csv
-import datetime
 import math
+import multiprocessing as mp
 import os
-import random
+import queue
 import sys
-import threading
-import time
 
 from PySide6.QtWidgets import (
     QApplication,
@@ -21,153 +18,39 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QMessageBox,
 )
-from PySide6.QtCore import Qt, QTimer, QThread, Signal
+from PySide6.QtCore import Qt, QTimer
 import pyqtgraph as pg
 
-
-class SineWaveWorker(QThread):
-    """Background worker for real-time 1553 streaming without blocking the UI."""
-
-    finished_streaming = Signal(str, str)  # (cmd_filepath, fb_filepath)
-    error_occurred = Signal(str)
-
-    def __init__(
-        self,
-        controller,
-        amp: float,
-        freq: float,
-        offset: float,
-        phase_rad: float,
-        duration_sec: float,
-        dt_sec: float,
-        time_data: list,
-        signals: dict,
-        data_lock: threading.Lock,
-        log_dir: str = "logs",
-    ):
-        super().__init__()
-        self.controller = controller
-        self.amp = amp
-        self.freq = freq
-        self.offset = offset
-        self.phase_rad = phase_rad
-        self.duration_sec = duration_sec
-        self.dt_sec = dt_sec
-
-        self.time_data = time_data
-        self.signals = signals
-        self.data_lock = data_lock
-        self.log_dir = log_dir
-
-        self._running = True
-
-    def stop(self):
-        """Request a clean stop from the UI thread."""
-        self._running = False
-
-    def run(self):
-        start_time = time.perf_counter()
-        step = 0
-
-        try:
-            while self._running:
-                t = time.perf_counter() - start_time
-                if t > self.duration_sec:
-                    break
-
-                # 1. Calculate command voltage and clamp to [-10V, +10V]
-                raw_cmd = (
-                    self.amp * math.sin(2.0 * math.pi * self.freq * t + self.phase_rad)
-                    + self.offset
-                )
-                cmd_voltage = max(-10.0, min(10.0, raw_cmd))
-
-                # 2. Send command & read feedback
-                # TODO: Replace this block with hex conversion + self.controller.send_bc_to_rt() / receive_rt_to_bc()
-                delayed_t = max(0.0, t - 0.04)
-                sim_fb = (
-                    self.amp
-                    * math.sin(2.0 * math.pi * self.freq * delayed_t + self.phase_rad)
-                    + self.offset
-                )
-                fb_voltage = max(-10.0, min(10.0, sim_fb * 0.96 + random.uniform(-0.15, 0.15)))
-
-                # 3. Thread-safe append to shared buffers
-                with self.data_lock:
-                    self.time_data.append(t)
-                    self.signals["command"].append(cmd_voltage)
-                    self.signals["feedback"].append(fb_voltage)
-
-                # 4. Hybrid precision wait until next scheduled tick
-                step += 1
-                next_tick = start_time + (step * self.dt_sec)
-                while self._running:
-                    remaining = next_tick - time.perf_counter()
-                    if remaining <= 0:
-                        break
-                    if remaining > 0.015:
-                        time.sleep(remaining - 0.015)
-                    else:
-                        time.sleep(0)  # Yield without Windows 15.6 ms oversleep
-
-        except Exception as e:
-            self.error_occurred.emit(str(e))
-        finally:
-            cmd_path, fb_path = self._save_logs()
-            self.finished_streaming.emit(cmd_path, fb_path)
-
-    def _save_logs(self) -> tuple[str, str]:
-        """Write commands and feedback to two separate CSV files after streaming ends."""
-        with self.data_lock:
-            times = list(self.time_data)
-            cmds = list(self.signals["command"])
-            fbs = list(self.signals["feedback"])
-
-        if not times:
-            return "", ""
-
-        os.makedirs(self.log_dir, exist_ok=True)
-        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        cmd_path = os.path.join(self.log_dir, f"commands_{timestamp}.csv")
-        fb_path = os.path.join(self.log_dir, f"feedback_{timestamp}.csv")
-
-        with open(cmd_path, mode="w", newline="") as f_cmd:
-            writer = csv.writer(f_cmd)
-            writer.writerow(["Time_s", "Command_V"])
-            for t_val, c_val in zip(times, cmds):
-                writer.writerow([f"{t_val:.6f}", f"{c_val:.6f}"])
-
-        with open(fb_path, mode="w", newline="") as f_fb:
-            writer = csv.writer(f_fb)
-            writer.writerow(["Time_s", "Feedback_V"])
-            for t_val, fb_val in zip(times, fbs):
-                writer.writerow([f"{t_val:.6f}", f"{fb_val:.6f}"])
-
-        return cmd_path, fb_path
+from sine_wave_worker import persistent_worker_loop, TX_SUB_ADDR, RX_SUB_ADDR
 
 
 class SineWaveWindow(QWidget):
     def __init__(self, controller=None):
         super().__init__()
         self.controller = controller
-        self.worker: SineWaveWorker | None = None
-        self.data_lock = threading.Lock()
-        self.current_duration = 20.0
+        self.worker_proc: mp.Process | None = None
+        self.cmd_queue: mp.Queue | None = None
+        self.data_queue: mp.Queue | None = None
+        self.stop_event = None
+        self._saved_conn_info = None
+        self._is_streaming = False
+        self.current_duration = 5.0
 
         self.setWindowTitle("Sine Wave Generator & Live Plot")
         self.setWindowFlags(
             Qt.WindowType.Window
-            | Qt.WindowType.CustomizeWindowHint
             | Qt.WindowType.WindowTitleHint
+            | Qt.WindowType.WindowSystemMenuHint
             | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint
             | Qt.WindowType.WindowCloseButtonHint
         )
 
-        # Plot refresh timer (~30 FPS) — runs on the UI thread
-        self.plot_timer = QTimer(self)
-        self.plot_timer.timeout.connect(self._update_plot)
+        # Poll the persistent child process queue (~30 FPS) on the UI thread
+        self.poll_timer = QTimer(self)
+        self.poll_timer.timeout.connect(self._poll_queue)
 
-        # Data buffers (easy to extend later with "current", "velocity", etc.)
+        # Data buffers
         self.time_data = []
         self.signals = {
             "command": [],
@@ -176,6 +59,22 @@ class SineWaveWindow(QWidget):
 
         self._init_ui()
         self._apply_styles()
+        self._ensure_worker_started()
+
+    def _ensure_worker_started(self):
+        """Pre-spawn one background worker process so Start Streaming has zero spawn delay."""
+        if self.worker_proc is not None and self.worker_proc.is_alive():
+            return
+
+        self.cmd_queue = mp.Queue()
+        self.data_queue = mp.Queue()
+        self.stop_event = mp.Event()
+        self.worker_proc = mp.Process(
+            target=persistent_worker_loop,
+            args=(self.cmd_queue, self.data_queue, self.stop_event),
+            daemon=True,
+        )
+        self.worker_proc.start()
 
     def _init_ui(self):
         main_layout = QVBoxLayout(self)
@@ -196,20 +95,23 @@ class SineWaveWindow(QWidget):
         self.amp_input = QDoubleSpinBox()
         self.amp_input.setRange(0.0, 10.0)
         self.amp_input.setSingleStep(0.5)
-        self.amp_input.setValue(5.0)
+        self.amp_input.setValue(1.0)
         self.amp_input.setSuffix(" V")
+        self.amp_input.setMinimumHeight(34)
 
         self.freq_input = QDoubleSpinBox()
         self.freq_input.setRange(0.05, 20.0)
         self.freq_input.setSingleStep(0.1)
         self.freq_input.setValue(1.0)
         self.freq_input.setSuffix(" Hz")
+        self.freq_input.setMinimumHeight(34)
 
         self.offset_input = QDoubleSpinBox()
         self.offset_input.setRange(-10.0, 10.0)
         self.offset_input.setSingleStep(0.5)
         self.offset_input.setValue(0.0)
         self.offset_input.setSuffix(" V")
+        self.offset_input.setMinimumHeight(34)
 
         grid.addWidget(QLabel("Amplitude:"), 0, 0)
         grid.addWidget(self.amp_input, 0, 1)
@@ -224,17 +126,20 @@ class SineWaveWindow(QWidget):
         self.phase_input.setSingleStep(15.0)
         self.phase_input.setValue(0.0)
         self.phase_input.setSuffix(" °")
+        self.phase_input.setMinimumHeight(34)
 
         self.duration_input = QDoubleSpinBox()
         self.duration_input.setRange(0.5, 300.0)
         self.duration_input.setSingleStep(1.0)
-        self.duration_input.setValue(20.0)
+        self.duration_input.setValue(5.0)
         self.duration_input.setSuffix(" s")
+        self.duration_input.setMinimumHeight(34)
 
         self.dt_input = QSpinBox()
         self.dt_input.setRange(1, 100)
-        self.dt_input.setValue(20)
+        self.dt_input.setValue(10)
         self.dt_input.setSuffix(" ms")
+        self.dt_input.setMinimumHeight(34)
 
         grid.addWidget(QLabel("Phase Shift:"), 1, 0)
         grid.addWidget(self.phase_input, 1, 1)
@@ -288,6 +193,7 @@ class SineWaveWindow(QWidget):
         self.window_input.setValue(5.0)
         self.window_input.setSuffix(" s")
         self.window_input.setFixedWidth(95)
+        self.window_input.setMinimumHeight(34)
         btn_row.addWidget(self.window_input)
 
         btn_row.addStretch()
@@ -295,7 +201,7 @@ class SineWaveWindow(QWidget):
         main_layout.addWidget(controls_group)
 
         # --- Live Plot Area ---
-        pg.setConfigOptions(antialias=False)
+        pg.setConfigOptions(antialias=True)
         self.plot_widget = pg.PlotWidget()
         self.plot_widget.setBackground("#ffffff")
         self.plot_widget.showGrid(x=True, y=True, alpha=0.3)
@@ -304,7 +210,6 @@ class SineWaveWindow(QWidget):
         self.plot_widget.setYRange(-10.5, 10.5)
         self.plot_widget.addLegend(offset=(10, 10))
 
-        # Curves dictionary — add future variables (current, velocity, etc.) here
         self.curves = {
             "command": self.plot_widget.plot(
                 [], [], name="Command (V)", pen=pg.mkPen(color="#1565c0", width=2)
@@ -335,10 +240,19 @@ class SineWaveWindow(QWidget):
 
     def _on_rolling_toggled(self, checked: bool):
         self.window_input.setEnabled(checked)
-        if not checked and self.worker is not None and self.worker.isRunning():
+        if not checked and self._is_streaming:
             self.plot_widget.setXRange(0, self.current_duration)
 
     def start_streaming(self):
+        self._ensure_worker_started()
+
+        # Drain any stale READY/old messages before starting
+        while True:
+            try:
+                self.data_queue.get_nowait()
+            except queue.Empty:
+                break
+
         amp = self.amp_input.value()
         freq = self.freq_input.value()
         offset = self.offset_input.value()
@@ -347,7 +261,6 @@ class SineWaveWindow(QWidget):
         dt_sec = self.dt_input.value() / 1000.0
         self.current_duration = duration_sec
 
-        # Warn if wave will clip outside [-10V, +10V]
         if (offset + amp > 10.0) or (offset - amp < -10.0):
             QMessageBox.warning(
                 self,
@@ -362,70 +275,141 @@ class SineWaveWindow(QWidget):
         else:
             self.plot_widget.setXRange(0, duration_sec)
 
+        # Hand off the USB-1553 card from the GUI process to the isolated child process
+        use_hardware = (
+            self.controller is not None
+            and getattr(self.controller, "is_connected", False)
+        )
+        cardnum = 0
+        rt_addr = 8
+        self._saved_conn_info = None
+
+        if use_hardware:
+            cardnum = self.controller.cardnum
+            rt_addr = self.controller.rt_addr
+            self._saved_conn_info = (
+                self.controller.cardnum,
+                self.controller.rt_addr,
+                self.controller.sub_addr,
+            )
+            self.controller.disconnect()
+
+        config = {
+            "use_hardware": use_hardware,
+            "cardnum": cardnum,
+            "rt_addr": rt_addr,
+            "tx_sub_addr": TX_SUB_ADDR,
+            "rx_sub_addr": RX_SUB_ADDR,
+            "amp": amp,
+            "freq": freq,
+            "offset": offset,
+            "phase_rad": phase_rad,
+            "duration_sec": duration_sec,
+            "dt_sec": dt_sec,
+            "log_dir": "logs",
+        }
+
+        self._is_streaming = True
         self.start_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self.clear_btn.setEnabled(False)
         self._set_inputs_enabled(False)
-        self.status_label.setText("Streaming in progress...")
 
-        self.worker = SineWaveWorker(
-            controller=self.controller,
-            amp=amp,
-            freq=freq,
-            offset=offset,
-            phase_rad=phase_rad,
-            duration_sec=duration_sec,
-            dt_sec=dt_sec,
-            time_data=self.time_data,
-            signals=self.signals,
-            data_lock=self.data_lock,
+        mode_text = (
+            "Hardware 1553 (Isolated Process)"
+            if use_hardware
+            else "Simulated (Isolated Process)"
         )
-        self.worker.finished_streaming.connect(self._on_streaming_finished)
-        self.worker.error_occurred.connect(self._on_worker_error)
+        self.status_label.setText(f"Streaming in progress ({mode_text})...")
 
-        self.worker.start()
-        self.plot_timer.start(33)  # ~30 FPS graph updates
+        self.cmd_queue.put(("START", config))
+        self.poll_timer.start(33)  # ~30 FPS queue drain & redraw
 
     def stop_streaming(self):
-        if self.worker is not None and self.worker.isRunning():
+        if self._is_streaming and self.stop_event is not None:
             self.stop_btn.setEnabled(False)
             self.status_label.setText("Stopping stream and saving logs...")
-            self.worker.stop()
+            self.stop_event.set()
 
-    def _on_streaming_finished(self, cmd_path: str, fb_path: str):
-        self.plot_timer.stop()
-        self._update_plot()  # Final redraw at current zoom (no auto zoom-out)
+    def _poll_queue(self):
+        if self.data_queue is None:
+            return
 
+        new_points = False
+        done_received = False
+        log_path = ""
+        error_msg = None
+
+        while True:
+            try:
+                msg_type, payload = self.data_queue.get_nowait()
+            except queue.Empty:
+                break
+
+            if msg_type == "DATA":
+                for t_val, cmd_v, fb_v in payload:
+                    self.time_data.append(t_val)
+                    self.signals["command"].append(cmd_v)
+                    self.signals["feedback"].append(fb_v)
+                new_points = True
+            elif msg_type == "ERROR":
+                error_msg = payload
+            elif msg_type == "DONE":
+                log_path = payload
+                done_received = True
+
+        if new_points:
+            self._update_plot()
+
+        if error_msg is not None:
+            QMessageBox.critical(self, "Streaming / 1553 Error", error_msg)
+
+        if done_received or (
+            self.worker_proc is not None and not self.worker_proc.is_alive()
+        ):
+            self._finish_streaming(log_path)
+
+    def _finish_streaming(self, log_path: str):
+        self.poll_timer.stop()
+        self._is_streaming = False
+
+        # Reconnect the GUI controller so the Home / Health Check screens stay connected
+        if self._saved_conn_info is not None and self.controller is not None:
+            cardnum, rt_addr, sub_addr = self._saved_conn_info
+            self._saved_conn_info = None
+            try:
+                self.controller.connect(cardnum, rt_addr, sub_addr)
+            except Exception as e:
+                QMessageBox.warning(
+                    self,
+                    "Reconnect Warning",
+                    f"Stream finished, but failed to reconnect main controller: {e}",
+                )
+
+        self._update_plot()
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
         self.clear_btn.setEnabled(True)
         self._set_inputs_enabled(True)
 
-        if cmd_path and fb_path:
+        if log_path:
             self.status_label.setText(
-                f"Done ({len(self.time_data)} points). Saved: {os.path.basename(cmd_path)} & {os.path.basename(fb_path)} — Drag graph to pan, or click 'Fit All'."
+                f"Done ({len(self.time_data)} points). Saved: {os.path.basename(log_path)} — Drag graph to pan, or click 'Fit All'."
             )
         else:
             self.status_label.setText("Stopped. No data logged.")
 
-    def _on_worker_error(self, error_msg: str):
-        QMessageBox.critical(self, "Streaming / 1553 Error", error_msg)
-
     def clear_plot(self):
-        with self.data_lock:
-            self.time_data.clear()
-            for key in self.signals:
-                self.signals[key].clear()
-                self.curves[key].setData([], [])
+        self.time_data.clear()
+        for key in self.signals:
+            self.signals[key].clear()
+            self.curves[key].setData([], [])
         self.status_label.setText("Plot cleared.")
 
     def fit_all_plot(self):
-        """Zoom out to fit the entire captured run on one screen."""
-        with self.data_lock:
-            if not self.time_data:
-                return
-            max_t = self.time_data[-1]
-
+        if not self.time_data:
+            return
+        max_t = self.time_data[-1]
         self.plot_widget.setXRange(0, max(max_t, 0.1))
         self.plot_widget.setYRange(-10.5, 10.5)
 
@@ -438,33 +422,68 @@ class SineWaveWindow(QWidget):
         self.dt_input.setEnabled(enabled)
 
     def _update_plot(self):
-        with self.data_lock:
-            t_snap = list(self.time_data)
-            cmd_snap = list(self.signals["command"])
-            fb_snap = list(self.signals["feedback"])
+        self.curves["command"].setData(self.time_data, self.signals["command"])
+        self.curves["feedback"].setData(self.time_data, self.signals["feedback"])
 
-        self.curves["command"].setData(t_snap, cmd_snap)
-        self.curves["feedback"].setData(t_snap, fb_snap)
-
-        if not t_snap:
+        if not self.time_data:
             return
 
         if self.rolling_checkbox.isChecked():
             win = self.window_input.value()
-            latest_t = t_snap[-1]
+            latest_t = self.time_data[-1]
             if latest_t <= win:
                 self.plot_widget.setXRange(0, win, padding=0)
             else:
                 self.plot_widget.setXRange(latest_t - win, latest_t, padding=0)
 
+    def shutdown_worker(self):
+        """Cleanly stop and terminate the persistent worker process when closing."""
+        self.poll_timer.stop()
+        self._is_streaming = False
+
+        if self.worker_proc is not None and self.worker_proc.is_alive():
+            if self.stop_event is not None:
+                self.stop_event.set()
+            if self.cmd_queue is not None:
+                try:
+                    self.cmd_queue.put_nowait(("EXIT", None))
+                except Exception:
+                    pass
+            if self.data_queue is not None:
+                attempts = 0
+                while self.worker_proc.is_alive() and attempts < 20:
+                    try:
+                        self.data_queue.get(timeout=0.05)
+                    except queue.Empty:
+                        attempts += 1
+            self.worker_proc.join(timeout=1.5)
+            if self.worker_proc.is_alive():
+                self.worker_proc.terminate()
+                self.worker_proc.join(timeout=1.0)
+            self.worker_proc.close()
+            self.worker_proc = None
+
+        for q in (self.cmd_queue, self.data_queue):
+            if q is not None:
+                q.close()
+        self.cmd_queue = None
+        self.data_queue = None
+        self.stop_event = None
+
+        if self._saved_conn_info is not None and self.controller is not None:
+            cardnum, rt_addr, sub_addr = self._saved_conn_info
+            self._saved_conn_info = None
+            try:
+                self.controller.connect(cardnum, rt_addr, sub_addr)
+            except Exception:
+                pass
+
     def closeEvent(self, event):
-        self.plot_timer.stop()
-        if self.worker is not None and self.worker.isRunning():
-            self.worker.stop()
-            self.worker.wait(2000)
+        self.shutdown_worker()
         event.accept()
 
     def _apply_styles(self):
+        # Leave QDoubleSpinBox / QSpinBox borders untouched so Fusion draws crisp native arrows
         self.setStyleSheet("""
             QWidget {
                 background-color: #f3f4f6;
@@ -495,17 +514,14 @@ class SineWaveWindow(QWidget):
             }
             QDoubleSpinBox, QSpinBox {
                 background-color: #ffffff;
-                border: 1px solid #6b7280;
-                border-radius: 4px;
-                padding: 4px 8px;
-                min-height: 28px;
+                color: #111827;
                 font-size: 15px;
             }
             QPushButton#startBtn {
                 background-color: #1565c0;
                 color: #ffffff;
                 font-weight: 600;
-                border: none;
+                border: 1px solid #0d47a1;
                 border-radius: 4px;
             }
             QPushButton#startBtn:hover {
@@ -513,12 +529,13 @@ class SineWaveWindow(QWidget):
             }
             QPushButton#startBtn:disabled {
                 background-color: #93c5fd;
+                border-color: #93c5fd;
             }
             QPushButton#stopBtn {
                 background-color: #dc2626;
                 color: #ffffff;
                 font-weight: 600;
-                border: none;
+                border: 1px solid #b91c1c;
                 border-radius: 4px;
             }
             QPushButton#stopBtn:hover {
@@ -526,28 +543,24 @@ class SineWaveWindow(QWidget):
             }
             QPushButton#stopBtn:disabled {
                 background-color: #fca5a5;
+                border-color: #fca5a5;
             }
             QPushButton#closeBtn {
-                background-color: #c7cbd1;
+                background-color: #e5e7eb;
                 color: #111827;
                 border: 1px solid #9ca3af;
                 border-radius: 4px;
             }
             QPushButton#closeBtn:hover {
-                background-color: #b5bac2;
+                background-color: #d1d5db;
             }
         """)
 
 
 if __name__ == "__main__":
+    mp.freeze_support()
     app = QApplication(sys.argv)
+    app.setStyle("Fusion")
     window = SineWaveWindow()
-    window.show()
-
-    screen = app.primaryScreen().availableGeometry()
-    frame_w = window.frameGeometry().width() - window.geometry().width()
-    frame_h = window.frameGeometry().height() - window.geometry().height()
-    window.move(screen.x(), screen.y())
-    window.resize(screen.width() - frame_w, screen.height() - frame_h)
-
+    window.showMaximized()
     sys.exit(app.exec())

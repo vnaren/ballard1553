@@ -71,7 +71,7 @@ class Mil1553Controller:
         if msg.errflags & bti1553.MSGERR1553_ANYERR:
             raise RuntimeError(f"Bus error receiving RT response (errflags: 0x{msg.errflags:04X}).")
 
-    def send_bc_to_rt(self, data: list[int]) -> int:
+    def send_bc_to_rt(self, rtAddr:int, subAddr:int, data: list[int]) -> int:
         """BC-to-RT using the saved RT & Sub-Address. Returns RT status word."""
         if not self.is_connected:
             raise RuntimeError("1553 card is not connected. Connect from the Home Page first.")
@@ -91,7 +91,7 @@ class Mil1553Controller:
         self._check_bus_errors(msg)
         return msg.swd1
 
-    def receive_rt_to_bc(self, word_count: int = 32) -> tuple[int, list[int]]:
+    def receive_rt_to_bc(self, rtAddr:int, subAddr:int, word_count: int = 32) -> tuple[int, list[int]]:
         """RT-to-BC using the saved RT & Sub-Address. Returns (status_word, data_list)."""
         if not self.is_connected:
             raise RuntimeError("1553 card is not connected. Connect from the Home Page first.")
